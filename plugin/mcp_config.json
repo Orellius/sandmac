@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "vm": {
+      "command": "sandmac",
+      "args": ["mcp"]
+    }
+  }
+}

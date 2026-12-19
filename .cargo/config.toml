@@ -1,0 +1,5 @@
+[env]
+# Raise the macOS minimum deployment target from rustc's default 11.0 to 13.0
+# so dyld uses chained fixups with kernel page-in linking instead of rebasing
+# __DATA_CONST pointers at process launch. Ignored on non-macOS targets.
+MACOSX_DEPLOYMENT_TARGET = "13.0"

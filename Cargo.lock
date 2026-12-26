@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "sandmac"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "sandmac-guest"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "sandmac-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",

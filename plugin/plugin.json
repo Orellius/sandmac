@@ -2,7 +2,7 @@
   "name": "sandmac",
   "displayName": "Sandmac",
   "version": "0.2.0",
-  "description": "Isolated Apple Silicon Linux micro-VM sandbox (Virtualization.framework, APFS CoW snapshots/rollback, VirtioSocket exec/patch, Air-Gapped by default, Egress allowlist proxy) exposed as an 11-tool MCP server.",
+  "description": "Isolated Apple Silicon Linux micro-VM sandbox (Virtualization.framework, APFS CoW snapshots/rollback, VirtioSocket exec/patch, Air-Gapped by default, Egress allowlist proxy) exposed as a 12-tool MCP server.",
   "author": "Orellius",
   "repository": "https://github.com/Orellius/sandmac",
   "suggestedPrompts": [

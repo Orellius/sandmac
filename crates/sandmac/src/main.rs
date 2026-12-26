@@ -239,6 +239,7 @@ fn run() -> Result<ExitCode> {
                 workspace_host: workspace,
                 workspace_readonly: workspace_ro,
                 net_allow,
+                ephemeral: false,
             };
             let (pid, elapsed) = start_vm_detached(&spec)?;
             let net_desc = if spec.net_allow.is_empty() {
@@ -324,7 +325,8 @@ fn run() -> Result<ExitCode> {
         Commands::EscapeCheck { name } => {
             let pid = vm_pid(&name)?.with_context(|| format!("VM '{name}' is not running"))?;
             let spec = load_vm_spec(&name)?;
-            let host_home = std::env::var("HOME").context("HOME environment variable is not set")?;
+            let host_home =
+                std::env::var("HOME").context("HOME environment variable is not set")?;
             let workspace_mount = spec
                 .workspace_host
                 .as_ref()

@@ -19,8 +19,8 @@ use serde_json::{Map, Value, json};
 
 use crate::clone::validate_host_file_path;
 use crate::daemon::{
-    VmInstanceSpec, exec_capture, list_vms, load_vm_spec, send_single_request, start_vm_detached,
-    stop_vm, vm_pid,
+    VmInstanceSpec, VmLease, attach_vm_lease, exec_capture, list_vms, load_vm_spec,
+    send_single_request, start_vm_detached, start_vm_ephemeral, stop_vm, vm_pid,
 };
 use crate::escape_check::{audit_host_lsof, format_escape_summary};
 use crate::snapshot::{create_snapshot, list_snapshots, rollback_snapshot};
@@ -32,11 +32,192 @@ const MAX_INLINE_FILE_BYTES: usize = 64 * 1024;
 
 static EPHEMERAL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Session state for a running stdio MCP server, holding Unix socket leases for
+/// any ephemeral VMs started during the session.
+struct McpSession {
+    leases: BTreeMap<String, VmLease>,
+}
+
+impl McpSession {
+    const fn new() -> Self {
+        Self {
+            leases: BTreeMap::new(),
+        }
+    }
+
+    fn handle_jsonrpc_line(&mut self, line: &str) -> Option<String> {
+        let parsed: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(err) => {
+                return Some(jsonrpc_error(
+                    &Value::Null,
+                    -32700,
+                    &format!("parse error: {err}"),
+                ));
+            }
+        };
+
+        let Some(obj) = parsed.as_object() else {
+            return Some(jsonrpc_error(
+                &Value::Null,
+                -32600,
+                "invalid request: expected JSON object",
+            ));
+        };
+
+        let id = obj.get("id").cloned();
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            return id
+                .map(|req_id| jsonrpc_error(&req_id, -32600, "invalid request: missing method"));
+        };
+
+        // Notifications omit "id" and must never receive a response.
+        let req_id = id?;
+
+        let params = obj
+            .get("params")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+
+        let response = match method {
+            "initialize" => Ok(handle_initialize(&params)),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            "tools/call" => self.handle_tools_call(&params),
+            _ => {
+                return Some(jsonrpc_error(
+                    &req_id,
+                    -32601,
+                    &format!("method not found: {method}"),
+                ));
+            }
+        };
+
+        match response {
+            Ok(result) => Some(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": result,
+                })
+                .to_string(),
+            ),
+            Err(err) => Some(jsonrpc_error(&req_id, err.code, &err.message)),
+        }
+    }
+
+    fn handle_tools_call(&mut self, params: &Value) -> std::result::Result<Value, RpcErr> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcErr::invalid_params("tools/call requires string 'name'"))?;
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+
+        let outcome = match name {
+            "vm_run" => tool_vm_run(args),
+            "vm_up" => self.tool_vm_up(args),
+            "vm_exec" => tool_vm_exec(args),
+            "vm_put" => tool_vm_put(args),
+            "vm_get" => tool_vm_get(args),
+            "vm_patch" => tool_vm_patch(args),
+            "vm_diff" => tool_vm_diff(args),
+            "vm_snapshot" => self.tool_vm_snapshot(args),
+            "vm_rollback" => self.tool_vm_rollback(args),
+            "vm_escape_check" => tool_vm_escape_check(args),
+            "vm_ls" => tool_vm_ls(),
+            "vm_down" => self.tool_vm_down(args),
+            _ => return Err(RpcErr::invalid_params(format!("unknown tool '{name}'"))),
+        };
+
+        match outcome {
+            Ok(ToolOutput { text, is_error }) => Ok(json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": is_error,
+            })),
+            Err(err) => Ok(json!({
+                "content": [{ "type": "text", "text": format!("error: {err:#}") }],
+                "isError": true,
+            })),
+        }
+    }
+
+    fn tool_vm_up(&mut self, raw: Value) -> Result<ToolOutput> {
+        let args: VmUpArgs = serde_json::from_value(raw).context("invalid vm_up arguments")?;
+        let spec = VmInstanceSpec {
+            name: args.name.clone(),
+            image: args.image,
+            cpus: args.cpus,
+            memory_mib: args.ram,
+            workspace_host: args.workspace,
+            workspace_readonly: args.workspace_ro,
+            net_allow: args.net_allow,
+            ephemeral: args.ephemeral,
+        };
+        let (pid, elapsed) = if spec.ephemeral {
+            let (pid, elapsed, lease) = start_vm_ephemeral(&spec)?;
+            self.leases.insert(args.name.clone(), lease);
+            (pid, elapsed)
+        } else {
+            start_vm_detached(&spec)?
+        };
+        let net_mode = if spec.net_allow.is_empty() {
+            "air-gapped".to_owned()
+        } else {
+            format!("allowlist({})", spec.net_allow.join(","))
+        };
+        ToolOutput::ok_json(&json!({
+            "name": args.name,
+            "pid": pid,
+            "boot_ms": elapsed.as_millis(),
+            "net_mode": net_mode,
+            "workspace_ro": spec.workspace_readonly,
+            "ephemeral": spec.ephemeral,
+        }))
+    }
+
+    fn tool_vm_down(&mut self, raw: Value) -> Result<ToolOutput> {
+        let args: VmDownArgs = serde_json::from_value(raw).context("invalid vm_down arguments")?;
+        stop_vm(&args.name, !args.keep)?;
+        self.leases.remove(&args.name);
+        ToolOutput::ok_json(&json!({
+            "name": args.name,
+            "stopped": true,
+            "removed": !args.keep,
+        }))
+    }
+
+    fn tool_vm_snapshot(&mut self, raw: Value) -> Result<ToolOutput> {
+        let args: VmSnapArgs =
+            serde_json::from_value(raw).context("invalid vm_snapshot arguments")?;
+        let outcome = create_snapshot(&args.name, &args.snapshot)?;
+        if outcome.restarted && self.leases.contains_key(&args.name) {
+            let lease = attach_vm_lease(&args.name, Duration::from_secs(5))?;
+            self.leases.insert(args.name, lease);
+        }
+        ToolOutput::ok_json(&serde_json::to_value(outcome)?)
+    }
+
+    fn tool_vm_rollback(&mut self, raw: Value) -> Result<ToolOutput> {
+        let args: VmSnapArgs =
+            serde_json::from_value(raw).context("invalid vm_rollback arguments")?;
+        let outcome = rollback_snapshot(&args.name, &args.snapshot)?;
+        if outcome.restarted && self.leases.contains_key(&args.name) {
+            let lease = attach_vm_lease(&args.name, Duration::from_secs(5))?;
+            self.leases.insert(args.name, lease);
+        }
+        ToolOutput::ok_json(&serde_json::to_value(outcome)?)
+    }
+}
+
 /// Run the stdio JSON-RPC 2.0 MCP server loop until stdin reaches EOF.
 pub fn run_mcp_server() -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
+    let mut session = McpSession::new();
 
     for line_res in stdin.lock().lines() {
         let line = line_res.context("reading MCP request from stdin")?;
@@ -44,7 +225,7 @@ pub fn run_mcp_server() -> Result<()> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(reply) = handle_jsonrpc_line(trimmed) {
+        if let Some(reply) = session.handle_jsonrpc_line(trimmed) {
             writeln!(out, "{reply}").context("writing MCP response to stdout")?;
             out.flush().context("flushing MCP stdout")?;
         }
@@ -55,64 +236,9 @@ pub fn run_mcp_server() -> Result<()> {
 /// Process one JSON-RPC 2.0 line and return an optional serialized JSON response.
 ///
 /// Notifications (messages without an `"id"` field) return `None`.
+#[allow(dead_code)]
 pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
-    let parsed: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(err) => {
-            return Some(jsonrpc_error(
-                &Value::Null,
-                -32700,
-                &format!("parse error: {err}"),
-            ));
-        }
-    };
-
-    let Some(obj) = parsed.as_object() else {
-        return Some(jsonrpc_error(
-            &Value::Null,
-            -32600,
-            "invalid request: expected JSON object",
-        ));
-    };
-
-    let id = obj.get("id").cloned();
-    let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return id.map(|req_id| jsonrpc_error(&req_id, -32600, "invalid request: missing method"));
-    };
-
-    // Notifications omit "id" and must never receive a response.
-    let req_id = id?;
-
-    let params = obj
-        .get("params")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Map::new()));
-
-    let response = match method {
-        "initialize" => Ok(handle_initialize(&params)),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
-        "tools/call" => handle_tools_call(&params),
-        _ => {
-            return Some(jsonrpc_error(
-                &req_id,
-                -32601,
-                &format!("method not found: {method}"),
-            ));
-        }
-    };
-
-    match response {
-        Ok(result) => Some(
-            json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": result,
-            })
-            .to_string(),
-        ),
-        Err(err) => Some(jsonrpc_error(&req_id, err.code, &err.message)),
-    }
+    McpSession::new().handle_jsonrpc_line(line)
 }
 
 struct RpcErr {
@@ -160,44 +286,6 @@ fn handle_initialize(params: &Value) -> Value {
     })
 }
 
-fn handle_tools_call(params: &Value) -> std::result::Result<Value, RpcErr> {
-    let name = params
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| RpcErr::invalid_params("tools/call requires string 'name'"))?;
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Map::new()));
-
-    let outcome = match name {
-        "vm_run" => tool_vm_run(args),
-        "vm_up" => tool_vm_up(args),
-        "vm_exec" => tool_vm_exec(args),
-        "vm_put" => tool_vm_put(args),
-        "vm_get" => tool_vm_get(args),
-        "vm_patch" => tool_vm_patch(args),
-        "vm_diff" => tool_vm_diff(args),
-        "vm_snapshot" => tool_vm_snapshot(args),
-        "vm_rollback" => tool_vm_rollback(args),
-        "vm_escape_check" => tool_vm_escape_check(args),
-        "vm_ls" => tool_vm_ls(),
-        "vm_down" => tool_vm_down(args),
-        _ => return Err(RpcErr::invalid_params(format!("unknown tool '{name}'"))),
-    };
-
-    match outcome {
-        Ok(ToolOutput { text, is_error }) => Ok(json!({
-            "content": [{ "type": "text", "text": text }],
-            "isError": is_error,
-        })),
-        Err(err) => Ok(json!({
-            "content": [{ "type": "text", "text": format!("error: {err:#}") }],
-            "isError": true,
-        })),
-    }
-}
-
 struct ToolOutput {
     text: String,
     is_error: bool,
@@ -234,6 +322,8 @@ struct VmUpArgs {
     workspace_ro: bool,
     #[serde(default)]
     net_allow: Vec<String>,
+    #[serde(default)]
+    ephemeral: bool,
 }
 
 fn default_image() -> String {
@@ -259,32 +349,6 @@ fn default_mode() -> String {
 }
 fn default_workspace_cwd() -> String {
     "/workspace".to_owned()
-}
-
-fn tool_vm_up(raw: Value) -> Result<ToolOutput> {
-    let args: VmUpArgs = serde_json::from_value(raw).context("invalid vm_up arguments")?;
-    let spec = VmInstanceSpec {
-        name: args.name.clone(),
-        image: args.image,
-        cpus: args.cpus,
-        memory_mib: args.ram,
-        workspace_host: args.workspace,
-        workspace_readonly: args.workspace_ro,
-        net_allow: args.net_allow,
-    };
-    let (pid, elapsed) = start_vm_detached(&spec)?;
-    let net_mode = if spec.net_allow.is_empty() {
-        "air-gapped".to_owned()
-    } else {
-        format!("allowlist({})", spec.net_allow.join(","))
-    };
-    ToolOutput::ok_json(&json!({
-        "name": args.name,
-        "pid": pid,
-        "boot_ms": elapsed.as_millis(),
-        "net_mode": net_mode,
-        "workspace_ro": spec.workspace_readonly,
-    }))
 }
 
 struct EphemeralVmGuard {
@@ -363,6 +427,7 @@ fn tool_vm_run(raw: Value) -> Result<ToolOutput> {
         workspace_host: args.workspace,
         workspace_readonly: args.workspace_ro,
         net_allow: args.net_allow,
+        ephemeral: true,
     };
     let net_mode = if spec.net_allow.is_empty() {
         "air-gapped".to_owned()
@@ -370,7 +435,7 @@ fn tool_vm_run(raw: Value) -> Result<ToolOutput> {
         format!("allowlist({})", spec.net_allow.join(","))
     };
 
-    let (_pid, boot_dur) = start_vm_detached(&spec)?;
+    let (_pid, boot_dur, _lease) = start_vm_ephemeral(&spec)?;
     let mut guard = EphemeralVmGuard::new(vm_name.clone());
 
     for file in args.files {
@@ -395,13 +460,7 @@ fn tool_vm_run(raw: Value) -> Result<ToolOutput> {
     let timeout = Duration::from_secs(args.timeout_secs.clamp(1, 3600));
 
     let out = exec_capture(
-        &vm_name,
-        program,
-        cmd_args,
-        args.cwd,
-        env_pairs,
-        cap,
-        timeout,
+        &vm_name, program, cmd_args, args.cwd, env_pairs, cap, timeout,
     )?;
 
     stop_vm(&vm_name, true)?;
@@ -448,13 +507,7 @@ fn tool_vm_exec(raw: Value) -> Result<ToolOutput> {
     let timeout = Duration::from_secs(args.timeout_secs.clamp(1, 3600));
 
     let out = exec_capture(
-        &args.name,
-        program,
-        cmd_args,
-        args.cwd,
-        env_pairs,
-        cap,
-        timeout,
+        &args.name, program, cmd_args, args.cwd, env_pairs, cap, timeout,
     )?;
 
     let payload = json!({
@@ -609,18 +662,6 @@ struct VmSnapArgs {
     snapshot: String,
 }
 
-fn tool_vm_snapshot(raw: Value) -> Result<ToolOutput> {
-    let args: VmSnapArgs = serde_json::from_value(raw).context("invalid vm_snapshot arguments")?;
-    let outcome = create_snapshot(&args.name, &args.snapshot)?;
-    ToolOutput::ok_json(&serde_json::to_value(outcome)?)
-}
-
-fn tool_vm_rollback(raw: Value) -> Result<ToolOutput> {
-    let args: VmSnapArgs = serde_json::from_value(raw).context("invalid vm_rollback arguments")?;
-    let outcome = rollback_snapshot(&args.name, &args.snapshot)?;
-    ToolOutput::ok_json(&serde_json::to_value(outcome)?)
-}
-
 #[derive(Deserialize)]
 struct VmNameArgs {
     name: String,
@@ -673,6 +714,7 @@ fn tool_vm_ls() -> Result<ToolOutput> {
             "running": vm.running,
             "pid": vm.pid,
             "net_mode": vm.net_mode,
+            "ephemeral": vm.ephemeral,
             "snapshots": snapshots,
         }));
     }
@@ -684,16 +726,6 @@ struct VmDownArgs {
     name: String,
     #[serde(default)]
     keep: bool,
-}
-
-fn tool_vm_down(raw: Value) -> Result<ToolOutput> {
-    let args: VmDownArgs = serde_json::from_value(raw).context("invalid vm_down arguments")?;
-    stop_vm(&args.name, !args.keep)?;
-    ToolOutput::ok_json(&json!({
-        "name": args.name,
-        "stopped": true,
-        "removed": !args.keep,
-    }))
 }
 
 fn tool_definitions() -> Value {
@@ -764,6 +796,10 @@ fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Optional Egress allowlist domains (e.g. ['pypi.org', 'github.com']). Empty = Air-Gapped."
+                    },
+                    "ephemeral": {
+                        "type": "boolean",
+                        "description": "Bind VM lifetime to this MCP session via a Unix socket lease; auto-destroys on session exit or crash (default: false)."
                     }
                 }
             }
@@ -961,6 +997,29 @@ mod tests {
                 "vm_down",
             ]
         );
+
+        let vm_up = tools
+            .iter()
+            .find(|t| t.get("name").and_then(Value::as_str) == Some("vm_up"))
+            .expect("vm_up schema");
+        assert_eq!(
+            vm_up["inputSchema"]["properties"]["ephemeral"]["type"],
+            "boolean"
+        );
+    }
+
+    #[test]
+    fn vm_up_args_default_ephemeral_to_false() {
+        let args: VmUpArgs =
+            serde_json::from_value(json!({ "name": "persistent-box" })).expect("parse args");
+        assert!(!args.ephemeral);
+
+        let eph: VmUpArgs = serde_json::from_value(json!({
+            "name": "ephemeral-box",
+            "ephemeral": true
+        }))
+        .expect("parse ephemeral args");
+        assert!(eph.ephemeral);
     }
 
     #[test]
